@@ -1,0 +1,35 @@
+{
+  "name": "@ethanresnick/migrator-plugin-postgres",
+  "version": "0.0.5",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "prepublishOnly": "pnpm run build",
+    "build": "tsc"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "devDependencies": {
+    "@ethanresnick/migrator": "^1.1.0",
+    "@types/pg": "^8.15.4",
+    "pg": "^8.16.0",
+    "typescript": "^5.8.3",
+    "umzug": "^3.8.2"
+  },
+  "peerDependencies": {
+    "@ethanresnick/migrator": "^1.1.0",
+    "@types/pg": "^8.15.4",
+    "pg": "^8.16.0",
+    "umzug": "^3.8.2"
+  },
+  "packageManager": "pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c"
+}
