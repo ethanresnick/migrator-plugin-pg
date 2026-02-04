@@ -1,4 +1,5 @@
 import { wrapMigration, type DatabaseConfig } from "@ethanresnick/migrator";
+import { isNonEmptyArray } from "@ethanresnick/type-party";
 import { readFileSync } from "fs";
 import { createRequire } from "module";
 import { Client, Pool, escapeIdentifier, type ClientConfig } from "pg";
@@ -12,28 +13,66 @@ type PostgresSupportedScriptFormats =
 
 type PostgresContext = { pool: Pool };
 
-export function makePostgresDatabaseConfig(opts: {
+export function makePostgresDatabaseConfig<Environment extends string>(opts: {
   defaultScriptFormat: PostgresSupportedScriptFormats;
   scriptsDirectory: string;
-  driverOpts: ClientConfig & { database: string };
-}): DatabaseConfig<PostgresSupportedScriptFormats, PostgresContext> {
-  const { driverOpts, scriptsDirectory, defaultScriptFormat } = opts;
+  defaultEnvironment?: Environment | undefined;
+  driverOpts: { [K in Environment]: ClientConfig & { database: string } };
+}): DatabaseConfig<
+  Environment,
+  PostgresSupportedScriptFormats,
+  PostgresContext
+> {
+  const {
+    driverOpts,
+    scriptsDirectory,
+    defaultScriptFormat,
+    defaultEnvironment,
+  } = opts;
+  const supportedEnvironments = Object.keys(driverOpts) as Environment[];
+
+  if (
+    defaultEnvironment !== undefined &&
+    !supportedEnvironments.includes(defaultEnvironment)
+  ) {
+    throw new Error(
+      `Default environment, if given, must be a key of driverOpts. ` +
+        `Got ${defaultEnvironment} but supported environments are ${supportedEnvironments.join(
+          ", "
+        )}.`
+    );
+  }
+
+  if (!isNonEmptyArray(supportedEnvironments)) {
+    throw new Error(
+      `Driver configuration for at least one environment must be provided.`
+    );
+  }
 
   // maxUses 1 makes sure that per-session state doesn't accidentally persist
   // across migrations. See github.com/brianc/node-postgres/issues/391
-  const pool = new Pool({ ...driverOpts, maxUses: 1 });
+  const poolsByEnvironment = Object.fromEntries(
+    supportedEnvironments.map((env) => [
+      env,
+      new Pool({ ...driverOpts[env], maxUses: 1 }),
+    ])
+  ) satisfies Record<string, Pool> as Record<Environment, Pool>;
 
   return {
+    supportedEnvironments,
+    defaultEnvironment,
     supportedScriptFormats: postgresSupportedScriptFormats,
     defaultScriptFormat,
     scriptsDirectory,
 
-    createStorage() {
-      return new PostgresStorage({ pool });
+    createStorage(env) {
+      return new PostgresStorage({
+        pool: poolsByEnvironment[env],
+      });
     },
 
-    createContext() {
-      return { pool };
+    createContext(env) {
+      return { pool: poolsByEnvironment[env] };
     },
 
     destroyContext(context) {
@@ -127,33 +166,38 @@ export function makePostgresDatabaseConfig(opts: {
         : defaultSqlStatements.join("\n") + "\n";
     },
 
-    async dropDbAndDisconnect() {
+    async dropDbAndDisconnect(env) {
       // Verify that the user provided valid credentials for the db we're
       // trying to drop, and that it exists, by trying to connect to it;
       // throw if we can't.
-      const client = await pool.connect();
+      const client = await poolsByEnvironment[env].connect();
       await client.release();
 
       // Now, connect to the default `postgres` db, rather than the db that we
       // want to drop, because, in postgres, the database currently connected
       // to cannot be dropped.
-      const client2 = new Client({ ...driverOpts, database: "postgres" });
+      const databaseName = driverOpts[env].database;
+
+      const client2 = new Client({ ...driverOpts[env], database: "postgres" });
       await client2.connect();
       try {
         await client2.query(
-          `DROP DATABASE ${escapeIdentifier(driverOpts.database)} WITH (FORCE);`
+          `DROP DATABASE ${escapeIdentifier(databaseName)} WITH (FORCE);`
         );
       } finally {
         await client2.end();
       }
     },
 
-    async prepareDbAndDisconnect() {
-      const client = await new Client({ ...driverOpts, database: "postgres" });
+    async prepareDbAndDisconnect(env) {
+      const client = await new Client({
+        ...driverOpts[env],
+        database: "postgres",
+      });
       await client.connect();
       try {
         await client.query(
-          `CREATE DATABASE ${escapeIdentifier(driverOpts.database)};`
+          `CREATE DATABASE ${escapeIdentifier(driverOpts[env].database)};`
         );
       } finally {
         await client.end();
