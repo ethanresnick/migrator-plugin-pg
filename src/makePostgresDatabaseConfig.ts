@@ -1,10 +1,19 @@
-import { wrapMigration, type DatabaseConfig } from "@ethanresnick/migrator";
+import {
+  isSnapshotScript,
+  toFileBaseName,
+  wrapMigration,
+  type DatabaseConfig,
+  type SnapshotResult,
+} from "@ethanresnick/migrator";
 import { isNonEmptyArray } from "@ethanresnick/type-party";
-import { readFileSync } from "fs";
+import { exec, spawn } from "child_process";
+import { readFile } from "fs/promises";
 import { createRequire } from "module";
 import { Client, Pool, escapeIdentifier, type ClientConfig } from "pg";
+import { promisify } from "util";
 import { PostgresStorage } from "./PostgresStorage.js";
 
+const execAsync = promisify(exec);
 const require = createRequire(import.meta.url);
 
 const postgresSupportedScriptFormats = ["sql", "cjs"] as const;
@@ -18,6 +27,47 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
   scriptsDirectory: string;
   defaultEnvironment?: Environment | undefined;
   driverOpts: { [K in Environment]: ClientConfig & { database: string } };
+  snapshot?: {
+    /** Postgres version for Docker container (default: '17') */
+    postgresVersion?: string;
+
+    /**
+     * Include OWNER TO clauses in the snapshot.
+     * If false, all objects will be owned by the user running the restore.
+     * Default: true
+     */
+    includeOwnership?: boolean;
+
+    /**
+     * Include GRANT/REVOKE statements in the snapshot.
+     * If false, default privileges will apply after restore.
+     * Default: true
+     */
+    includePrivileges?: boolean;
+
+    /**
+     * Include CREATE ROLE statements in the schema snapshot.
+     * Roles are cluster-level objects and are dumped using pg_dumpall --roles-only.
+     * Note: This only includes roles created by your init script or migrations,
+     * not the default postgres superuser.
+     * Default: true
+     */
+    includeRoles?: boolean;
+
+    /**
+     * Path to an init script that will be mounted into the Docker container
+     * at /docker-entrypoint-initdb.d/init.sh and run before migrations are applied.
+     * Useful for creating roles/users that are referenced by the migrations.
+     */
+    initScriptPath?: string;
+
+    /**
+     * Additional environment variables to pass to the Docker container.
+     * Useful for configuring init scripts or Postgres settings.
+     * Example: { MY_VAR: "value", POSTGRES_INITDB_ARGS: "--data-checksums" }
+     */
+    dockerEnv?: Record<string, string>;
+  };
 }): DatabaseConfig<
   Environment,
   PostgresSupportedScriptFormats,
@@ -80,37 +130,46 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     },
 
     resolveScript(params) {
-      const { path } = params;
-      const { pool: pool } = params.context;
+      const { path: scriptPath, name } = params;
+      const { pool } = params.context;
 
-      const baseResult = path.endsWith(".cjs")
+      const baseResult = scriptPath.endsWith(".cjs")
         ? {
             name: params.name,
             async up() {
-              const { up } = require(path);
+              const { up } = require(scriptPath);
               await up(params.context);
             },
             async down() {
-              const { down } = require(path);
+              const { down } = require(scriptPath);
               if (!down) {
-                throw new Error(`No down function found in ${path}`);
+                throw new Error(`No down function found in ${scriptPath}`);
               }
 
               await down(params.context);
             },
           }
-        : {
-            name: params.name,
-            async up() {
-              const sql = readFileSync(path, "utf8");
-              const client = await pool.connect();
-              try {
-                await client.query(sql);
-              } finally {
-                await client.release();
-              }
-            },
-          };
+        : isSnapshotScript(toFileBaseName(name))
+          ? {
+              // Snapshot SQL files use COPY statements which require psql
+              name: params.name,
+              async up() {
+                const sql = await readFile(scriptPath, "utf8");
+                await executeSqlViaPsql(pool, sql);
+              },
+            }
+          : {
+              name: params.name,
+              async up() {
+                const sql = await readFile(scriptPath, "utf8");
+                const client = await pool.connect();
+                try {
+                  await client.query(sql);
+                } finally {
+                  await client.release();
+                }
+              },
+            };
 
       async function validatePostgresViews() {
         const views = await pool.query(`
@@ -203,5 +262,348 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         await client.end();
       }
     },
+
+    async generateSnapshot({ env, scripts }): Promise<SnapshotResult> {
+      const headerComment = buildSqlSnapshotHeaderComment(scripts);
+      const containerName = `migrator-snapshot-${Date.now()}`;
+      const pgVersion = opts.snapshot?.postgresVersion ?? "17";
+      const containerPort = 5432;
+      const initScriptPath = opts.snapshot?.initScriptPath;
+      const dockerEnv = opts.snapshot?.dockerEnv ?? {};
+      const databaseName = driverOpts[env].database;
+
+      try {
+        // 1. Start Postgres container with a published port
+        console.log(`Starting Postgres ${pgVersion} container...`);
+        const initVolumeMount = initScriptPath
+          ? `-v "${initScriptPath}:/docker-entrypoint-initdb.d/init.sh" `
+          : "";
+        const customEnvFlags = Object.entries(dockerEnv)
+        // Escape any single quotes in the value
+          .map(([key, value]) => `-e '${key}=${value.replace(/'/g, "'\\''")}'`)
+          .join(" ");
+
+        const dockerCmd =
+          `docker run -d --name ${containerName} ` +
+          `-p ${containerPort} ` +
+          initVolumeMount +
+          `-e POSTGRES_PASSWORD=postgres ` +
+          `-e POSTGRES_HOST_AUTH_METHOD=trust ` +
+          `-e POSTGRES_DB=${databaseName} ` +
+          (customEnvFlags ? `${customEnvFlags} ` : "") +
+          `postgres:${pgVersion}`;
+
+        try {
+          const { stderr } = await execAsync(dockerCmd);
+          if (stderr) {
+            console.warn(`Docker warning: ${stderr}`);
+          }
+        } catch (e) {
+          const error = e as Error & { stderr?: string };
+          throw new Error(
+            `Failed to start Docker container: ${error.message}\n${error.stderr || ""}`
+          );
+        }
+
+        // 2. Wait for container to be in running state
+        console.log("Waiting for container to start...");
+        await waitForContainerRunning(containerName);
+
+        // 3. Wait for Postgres to be ready
+        console.log("Waiting for Postgres to be ready...");
+        await waitForPostgresReady(containerName);
+
+        // 4. Get the mapped port
+        const hostPort = await getContainerPort(containerName, containerPort);
+
+        // 5. Create a pool connected to the container
+        const snapshotPool = new Pool({
+          host: "localhost",
+          port: hostPort,
+          user: "postgres",
+          database: databaseName,
+          max: 1,
+        });
+        
+        // Apply all scripts using resolveScript
+        console.log(
+          `Applying ${scripts.length} scripts to ephemeral database...`
+        );
+        for (const script of scripts) {
+          console.log(`  Applying: ${script.name}`);
+          const runnable = this.resolveScript({
+            name: script.name,
+            path: script.path,
+            context: { pool: snapshotPool },
+          });
+          await runnable.up({
+            name: script.name,
+            path: script.path,
+            context: { pool: snapshotPool },
+          });
+        }
+
+        await snapshotPool.end();
+
+        // Build pg_dump flags based on options
+        const includeOwnership = opts.snapshot?.includeOwnership ?? true;
+        const includePrivileges = opts.snapshot?.includePrivileges ?? true;
+        const includeRoles = opts.snapshot?.includeRoles ?? true;
+        const ownerFlag = includeOwnership ? "" : "--no-owner ";
+        const privilegesFlag = includePrivileges ? "" : "--no-privileges ";
+
+        // Dump roles if requested (roles are cluster-level, need pg_dumpall)
+        let rolesDump = "";
+        if (includeRoles) {
+          console.log("Dumping roles...");
+          const { stdout: rawRolesDump } = await execAsync(
+            `docker exec ${containerName} pg_dumpall -U postgres --roles-only`
+          );
+          // Filter out the default postgres superuser role since it always exists
+          rolesDump = rawRolesDump
+            .split("\n")
+            .filter((line) => {
+              // Skip CREATE ROLE postgres and ALTER ROLE postgres lines
+              const trimmed = line.trim();
+              return (
+                !trimmed.startsWith("CREATE ROLE postgres") &&
+                !trimmed.startsWith("ALTER ROLE postgres")
+              );
+            })
+            .join("\n")
+            .trim();
+          if (rolesDump) {
+            rolesDump = "-- Roles\n" + rolesDump + "\n\n";
+          }
+        }
+
+        // Dump schema only
+        console.log("Dumping schema...");
+        const { stdout: schemaDump } = await execAsync(
+          `docker exec ${containerName} pg_dump -U postgres -d ${databaseName} ` +
+            `--schema-only ${ownerFlag}${privilegesFlag}`
+        );
+
+        // Dump data only using COPY format (fast loading)
+        console.log("Dumping data...");
+        const { stdout: dataDump } = await execAsync(
+          `docker exec ${containerName} pg_dump -U postgres -d ${databaseName} ` +
+            `--data-only ${ownerFlag}${privilegesFlag}`
+        );
+
+        return {
+          schemaMigration: {
+            content: headerComment + rolesDump + wrapInTransaction(schemaDump),
+            format: "sql",
+          },
+          seedMigration: {
+            content: headerComment + wrapInTransaction(dataDump),
+            format: "sql",
+          },
+        };
+      } finally {
+        // Cleanup container
+        console.log("Cleaning up container...");
+        await execAsync(`docker rm -f ${containerName}`).catch(() => {});
+      }
+    },
   };
+}
+
+function wrapInTransaction(sql: string): string {
+  return `BEGIN;\n\n${sql}\nCOMMIT;\n`;
+}
+
+/**
+ * Executes SQL via psql, which properly handles COPY FROM stdin statements.
+ * Regular client.query() cannot handle the COPY protocol.
+ */
+async function executeSqlViaPsql(pool: Pool, sql: string): Promise<void> {
+  // Extract connection info from pool.options (exists at runtime but not in TS types)
+  const opts = (pool as unknown as { options: Record<string, unknown> }).options;
+  const host = (opts["host"] as string) || "localhost";
+  const port = (opts["port"] as number) || 5432;
+  const user = (opts["user"] as string) || "postgres";
+  const database = (opts["database"] as string) || "postgres";
+  const password = (opts["password"] as string) || "";
+
+  const env: Record<string, string> = { ...process.env } as Record<string, string>;
+  if (password) {
+    env["PGPASSWORD"] = password;
+  }
+
+  const psqlArgs = [
+    "-h", host,
+    "-p", String(port),
+    "-U", user,
+    "-d", database,
+    "-v", "ON_ERROR_STOP=1",
+  ];
+
+  return new Promise((resolve, reject) => {
+    const psql = spawn("psql", psqlArgs, {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stderr = "";
+    let stdout = "";
+
+    psql.stdout.on("data", (data: Buffer) => {
+      stdout += data.toString();
+    });
+
+    psql.stderr.on("data", (data: Buffer) => {
+      stderr += data.toString();
+    });
+
+    psql.on("error", (error) => {
+      reject(new Error(`Failed to spawn psql: ${error.message}`));
+    });
+
+    psql.on("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `Failed to execute SQL via psql (exit code ${code}):\n${stderr || stdout}`
+          )
+        );
+      }
+    });
+
+    // Write SQL to stdin and close it
+    psql.stdin.write(sql);
+    psql.stdin.end();
+  });
+}
+
+function buildSqlSnapshotHeaderComment(
+  scripts: Array<{ name: string }>
+): string {
+  return `-- SNAPSHOT MIGRATION
+-- Generated: ${new Date().toISOString()}
+--
+-- This snapshot replaces the following ${scripts.length} scripts:
+${scripts.map((s) => `--   ${s.name}`).join("\n")}
+--
+-- DO NOT EDIT MANUALLY
+
+`;
+}
+
+async function waitForContainerRunning(
+  containerName: string,
+  maxAttempts = 30
+): Promise<void> {
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      const { stdout } = await execAsync(
+        `docker inspect -f '{{.State.Status}}' ${containerName}`
+      );
+      const status = stdout.trim();
+
+      if (status === "running") {
+        return;
+      }
+
+      if (status === "exited" || status === "dead") {
+        const { stdout: logs } = await execAsync(
+          `docker logs ${containerName} 2>&1`
+        );
+        throw new Error(
+          `Container exited unexpectedly with status: ${status}\nLogs:\n${logs}`
+        );
+      }
+
+      // Status might be "created" or "starting", wait and retry
+      await sleep(500);
+    } catch (e) {
+      if (e instanceof Error && e.message.includes("exited unexpectedly")) {
+        throw e;
+      }
+      // Inspection failed, wait and retry
+      await sleep(500);
+    }
+  }
+
+  throw new Error(
+    `Container ${containerName} did not reach running state after ${maxAttempts} attempts`
+  );
+}
+
+async function waitForPostgresReady(
+  containerName: string,
+  maxAttempts = 30
+): Promise<void> {
+  for (let i = 0; i < maxAttempts; i++) {
+    // First check if container is still running
+    try {
+      const { stdout: status } = await execAsync(
+        `docker inspect -f '{{.State.Status}}' ${containerName}`
+      );
+      const containerStatus = status.trim();
+      if (containerStatus === "exited" || containerStatus === "dead") {
+        // Container died, get logs for debugging
+        const { stdout: logs } = await execAsync(
+          `docker logs ${containerName} 2>&1`
+        );
+        throw new Error(
+          `Postgres container exited unexpectedly. Status: ${containerStatus}\nLogs:\n${logs}`
+        );
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes("exited unexpectedly")) {
+        throw e;
+      }
+      // Container might not exist yet, continue waiting
+    }
+
+    // Check if postgres is ready
+    try {
+      await execAsync(`docker exec ${containerName} pg_isready -U postgres`);
+      return;
+    } catch {
+      if (i < maxAttempts - 1) {
+        await sleep(1000);
+      }
+    }
+  }
+
+  // Final attempt failed, get logs for debugging
+  try {
+    const { stdout: logs } = await execAsync(
+      `docker logs ${containerName} 2>&1`
+    );
+    throw new Error(
+      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.\nLogs:\n${logs}`
+    );
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("failed to become ready")) {
+      throw e;
+    }
+    throw new Error(
+      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.`
+    );
+  }
+}
+
+async function getContainerPort(
+  containerName: string,
+  containerPort: number
+): Promise<number> {
+  const { stdout } = await execAsync(
+    `docker port ${containerName} ${containerPort}`
+  );
+  // Output like "0.0.0.0:55432" or ":::55432"
+  const match = stdout.match(/:(\d+)/);
+  if (!match) {
+    throw new Error(`Could not determine mapped port for ${containerName}`);
+  }
+  return parseInt(match[1]!, 10);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
