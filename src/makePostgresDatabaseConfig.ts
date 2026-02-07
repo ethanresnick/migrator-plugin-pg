@@ -5,11 +5,13 @@ import {
   type DatabaseConfig,
   type SnapshotResult,
 } from "@ethanresnick/migrator";
-import { isNonEmptyArray } from "@ethanresnick/type-party";
 import { exec, spawn } from "child_process";
+import { createReadStream } from "fs";
 import { readFile } from "fs/promises";
 import { createRequire } from "module";
 import { Client, Pool, escapeIdentifier, type ClientConfig } from "pg";
+import type { Readable } from "stream";
+import { isNonEmptyArray } from "type-party/runtime/nonempty.js";
 import { promisify } from "util";
 import { PostgresStorage } from "./PostgresStorage.js";
 
@@ -46,13 +48,16 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     includePrivileges?: boolean;
 
     /**
-     * Include CREATE ROLE statements in the schema snapshot.
-     * Roles are cluster-level objects and are dumped using pg_dumpall --roles-only.
-     * Note: This only includes roles created by your init script or migrations,
-     * not the default postgres superuser.
-     * Default: true
+     * Include CREATE ROLE statements in the schema snapshot. Roles are
+     * cluster-level objects and are dumped using pg_dumpall --roles-only.
      */
     includeRoles?: boolean;
+
+    /**
+     * Include passwords for roles in the schema snapshot.
+     * Default: false
+     */
+    includeRolePasswords?: boolean;
 
     /**
      * Path to an init script that will be mounted into the Docker container
@@ -62,11 +67,27 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     initScriptPath?: string;
 
     /**
+     * If the migrations are themselves tracked in the same database, then the
+     * storage system may create a schema to track them before the snapshot can
+     * be applied, such that the snapshod also creating that schema will result
+     * in a "schema rlaedy exists" error. To avoid that, set this to the name of
+     * the schema holding the migrations, and that schema will not appear in the
+     * snapshot.
+     */
+    migrationsSchemaName?: string;
+
+    /**
      * Additional environment variables to pass to the Docker container.
      * Useful for configuring init scripts or Postgres settings.
      * Example: { MY_VAR: "value", POSTGRES_INITDB_ARGS: "--data-checksums" }
      */
     dockerEnv?: Record<string, string>;
+
+    /**
+     * Code to run after the snapshot has been applied to the database.
+     * Useful for things like setting role passwords.
+     */
+    postSnapshotHook?: (context: PostgresContext) => Promise<void>;
   };
 }): DatabaseConfig<
   Environment,
@@ -88,14 +109,14 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     throw new Error(
       `Default environment, if given, must be a key of driverOpts. ` +
         `Got ${defaultEnvironment} but supported environments are ${supportedEnvironments.join(
-          ", "
-        )}.`
+          ", ",
+        )}.`,
     );
   }
 
   if (!isNonEmptyArray(supportedEnvironments)) {
     throw new Error(
-      `Driver configuration for at least one environment must be provided.`
+      `Driver configuration for at least one environment must be provided.`,
     );
   }
 
@@ -105,7 +126,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     supportedEnvironments.map((env) => [
       env,
       new Pool({ ...driverOpts[env], maxUses: 1 }),
-    ])
+    ]),
   ) satisfies Record<string, Pool> as Record<Environment, Pool>;
 
   return {
@@ -154,8 +175,13 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
               // Snapshot SQL files use COPY statements which require psql
               name: params.name,
               async up() {
-                const sql = await readFile(scriptPath, "utf8");
-                await executeSqlViaPsql(pool, sql);
+                const stream = createReadStream(scriptPath, "utf8");
+                await executeSqlViaPsql(pool, stream, {
+                  onErrorStop: false,
+                });
+                if (opts.snapshot?.postSnapshotHook) {
+                  await opts.snapshot.postSnapshotHook(params.context);
+                }
               },
             }
           : {
@@ -186,10 +212,10 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
             await pool.query(`
               SELECT * 
               FROM ${escapeIdentifier(it.schemaName)}.${escapeIdentifier(
-              it.viewName
-            )}
+                it.viewName,
+              )}
               LIMIT 10`);
-          })
+          }),
         );
       }
 
@@ -214,7 +240,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     try {
     ${defaultSqlStatements
       .map((it) =>
-        it.trim() === "" ? it : `      await client.query("${it}");`
+        it.trim() === "" ? it : `      await client.query("${it}");`,
       )
       .join("\n")}
     } finally {
@@ -241,7 +267,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
       await client2.connect();
       try {
         await client2.query(
-          `DROP DATABASE ${escapeIdentifier(databaseName)} WITH (FORCE);`
+          `DROP DATABASE ${escapeIdentifier(databaseName)} WITH (FORCE);`,
         );
       } finally {
         await client2.end();
@@ -256,21 +282,26 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
       await client.connect();
       try {
         await client.query(
-          `CREATE DATABASE ${escapeIdentifier(driverOpts[env].database)};`
+          `CREATE DATABASE ${escapeIdentifier(driverOpts[env].database)};`,
         );
       } finally {
         await client.end();
       }
     },
 
-    async generateSnapshot({ env, scripts }): Promise<SnapshotResult> {
+    async generateSnapshot(
+      scripts: Array<{ path: string; name: string }>,
+      env?: Environment,
+    ): Promise<SnapshotResult> {
+      const effectiveEnv =
+        env ?? opts.defaultEnvironment ?? supportedEnvironments[0]!;
       const headerComment = buildSqlSnapshotHeaderComment(scripts);
       const containerName = `migrator-snapshot-${Date.now()}`;
       const pgVersion = opts.snapshot?.postgresVersion ?? "17";
       const containerPort = 5432;
       const initScriptPath = opts.snapshot?.initScriptPath;
       const dockerEnv = opts.snapshot?.dockerEnv ?? {};
-      const databaseName = driverOpts[env].database;
+      const databaseName = driverOpts[effectiveEnv].database;
 
       try {
         // 1. Start Postgres container with a published port
@@ -279,7 +310,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
           ? `-v "${initScriptPath}:/docker-entrypoint-initdb.d/init.sh" `
           : "";
         const customEnvFlags = Object.entries(dockerEnv)
-        // Escape any single quotes in the value
+          // Escape any single quotes in the value
           .map(([key, value]) => `-e '${key}=${value.replace(/'/g, "'\\''")}'`)
           .join(" ");
 
@@ -301,16 +332,13 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         } catch (e) {
           const error = e as Error & { stderr?: string };
           throw new Error(
-            `Failed to start Docker container: ${error.message}\n${error.stderr || ""}`
+            `Failed to start Docker container: ${error.message}\n${error.stderr || ""}`,
           );
         }
 
         // 2. Wait for container to be in running state
-        console.log("Waiting for container to start...");
-        await waitForContainerRunning(containerName);
-
-        // 3. Wait for Postgres to be ready
         console.log("Waiting for Postgres to be ready...");
+        await waitForContainerRunning(containerName);
         await waitForPostgresReady(containerName);
 
         // 4. Get the mapped port
@@ -324,10 +352,10 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
           database: databaseName,
           max: 1,
         });
-        
+
         // Apply all scripts using resolveScript
         console.log(
-          `Applying ${scripts.length} scripts to ephemeral database...`
+          `Applying ${scripts.length} scripts to ephemeral database...`,
         );
         for (const script of scripts) {
           console.log(`  Applying: ${script.name}`);
@@ -348,16 +376,25 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         // Build pg_dump flags based on options
         const includeOwnership = opts.snapshot?.includeOwnership ?? true;
         const includePrivileges = opts.snapshot?.includePrivileges ?? true;
+
+        // Dumping roles will put (hashed) passwords in the snapshot, which is
+        // not desirable usually.
         const includeRoles = opts.snapshot?.includeRoles ?? true;
+        const includeRolePasswords =
+          opts.snapshot?.includeRolePasswords ?? false;
+
         const ownerFlag = includeOwnership ? "" : "--no-owner ";
         const privilegesFlag = includePrivileges ? "" : "--no-privileges ";
+        const migrationsSchemaFlag = opts.snapshot?.migrationsSchemaName
+          ? `--exclude-schema=${opts.snapshot.migrationsSchemaName} `
+          : "";
 
         // Dump roles if requested (roles are cluster-level, need pg_dumpall)
         let rolesDump = "";
         if (includeRoles) {
           console.log("Dumping roles...");
           const { stdout: rawRolesDump } = await execAsync(
-            `docker exec ${containerName} pg_dumpall -U postgres --roles-only`
+            `docker exec ${containerName} pg_dumpall -U postgres --roles-only${includeRolePasswords ? "" : " --no-role-passwords"}`,
           );
           // Filter out the default postgres superuser role since it always exists
           rolesDump = rawRolesDump
@@ -377,29 +414,29 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
           }
         }
 
-        // Dump schema only
+        // Dump schema only. Doing two dumps is slower, but makes the snapshot
+        // easier to read.
         console.log("Dumping schema...");
         const { stdout: schemaDump } = await execAsync(
           `docker exec ${containerName} pg_dump -U postgres -d ${databaseName} ` +
-            `--schema-only ${ownerFlag}${privilegesFlag}`
+            `--schema-only ${ownerFlag}${privilegesFlag}${migrationsSchemaFlag}`,
         );
 
         // Dump data only using COPY format (fast loading)
         console.log("Dumping data...");
         const { stdout: dataDump } = await execAsync(
           `docker exec ${containerName} pg_dump -U postgres -d ${databaseName} ` +
-            `--data-only ${ownerFlag}${privilegesFlag}`
+            `--data-only ${ownerFlag}${privilegesFlag}${migrationsSchemaFlag}`,
         );
 
+        const schemaContent =
+          headerComment +
+          rolesDump +
+          wrapInTransaction(schemaDump + "\n\n" + dataDump);
+
         return {
-          schemaMigration: {
-            content: headerComment + rolesDump + wrapInTransaction(schemaDump),
-            format: "sql",
-          },
-          seedMigration: {
-            content: headerComment + wrapInTransaction(dataDump),
-            format: "sql",
-          },
+          migrationScriptContent: schemaContent,
+          format: "sql",
         };
       } finally {
         // Cleanup container
@@ -417,27 +454,44 @@ function wrapInTransaction(sql: string): string {
 /**
  * Executes SQL via psql, which properly handles COPY FROM stdin statements.
  * Regular client.query() cannot handle the COPY protocol.
+ * Accepts either a string or a readable stream for streaming large files.
+ *
+ * @param options.onErrorStop - When true (default), psql exits on first error. When false,
+ *   psql continues on errors—useful for pg_dumpall output where "role already exists" and
+ *   similar errors are expected and harmless per PostgreSQL docs.
  */
-async function executeSqlViaPsql(pool: Pool, sql: string): Promise<void> {
+async function executeSqlViaPsql(
+  pool: Pool,
+  sqlOrStream: string | Readable,
+  options?: { onErrorStop?: boolean },
+): Promise<void> {
   // Extract connection info from pool.options (exists at runtime but not in TS types)
-  const opts = (pool as unknown as { options: Record<string, unknown> }).options;
+  const opts = (pool as unknown as { options: Record<string, unknown> })
+    .options;
   const host = (opts["host"] as string) || "localhost";
   const port = (opts["port"] as number) || 5432;
   const user = (opts["user"] as string) || "postgres";
   const database = (opts["database"] as string) || "postgres";
   const password = (opts["password"] as string) || "";
 
-  const env: Record<string, string> = { ...process.env } as Record<string, string>;
+  const env: Record<string, string> = { ...process.env } as Record<
+    string,
+    string
+  >;
   if (password) {
     env["PGPASSWORD"] = password;
   }
 
   const psqlArgs = [
-    "-h", host,
-    "-p", String(port),
-    "-U", user,
-    "-d", database,
-    "-v", "ON_ERROR_STOP=1",
+    "-h",
+    host,
+    "-p",
+    String(port),
+    "-U",
+    user,
+    "-d",
+    database,
+    ...(options?.onErrorStop !== false ? ["-v", "ON_ERROR_STOP=1"] : []),
   ];
 
   return new Promise((resolve, reject) => {
@@ -457,6 +511,14 @@ async function executeSqlViaPsql(pool: Pool, sql: string): Promise<void> {
       stderr += data.toString();
     });
 
+    // EPIPE occurs when psql exits before consuming all input (e.g., on SQL error
+    // with ON_ERROR_STOP=1). Don't propagate - the 'close' handler will report the exit code.
+    psql.stdin.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code !== "EPIPE") {
+        reject(err);
+      }
+    });
+
     psql.on("error", (error) => {
       reject(new Error(`Failed to spawn psql: ${error.message}`));
     });
@@ -467,20 +529,24 @@ async function executeSqlViaPsql(pool: Pool, sql: string): Promise<void> {
       } else {
         reject(
           new Error(
-            `Failed to execute SQL via psql (exit code ${code}):\n${stderr || stdout}`
-          )
+            `Failed to execute SQL via psql (exit code ${code}):\n${stderr || stdout}`,
+          ),
         );
       }
     });
 
-    // Write SQL to stdin and close it
-    psql.stdin.write(sql);
-    psql.stdin.end();
+    if (typeof sqlOrStream === "string") {
+      psql.stdin.write(sqlOrStream);
+      psql.stdin.end();
+    } else {
+      sqlOrStream.on("error", (err) => reject(err));
+      sqlOrStream.pipe(psql.stdin);
+    }
   });
 }
 
 function buildSqlSnapshotHeaderComment(
-  scripts: Array<{ name: string }>
+  scripts: Array<{ name: string }>,
 ): string {
   return `-- SNAPSHOT MIGRATION
 -- Generated: ${new Date().toISOString()}
@@ -495,12 +561,12 @@ ${scripts.map((s) => `--   ${s.name}`).join("\n")}
 
 async function waitForContainerRunning(
   containerName: string,
-  maxAttempts = 30
+  maxAttempts = 30,
 ): Promise<void> {
   for (let i = 0; i < maxAttempts; i++) {
     try {
       const { stdout } = await execAsync(
-        `docker inspect -f '{{.State.Status}}' ${containerName}`
+        `docker inspect -f '{{.State.Status}}' ${containerName}`,
       );
       const status = stdout.trim();
 
@@ -510,10 +576,10 @@ async function waitForContainerRunning(
 
       if (status === "exited" || status === "dead") {
         const { stdout: logs } = await execAsync(
-          `docker logs ${containerName} 2>&1`
+          `docker logs ${containerName} 2>&1`,
         );
         throw new Error(
-          `Container exited unexpectedly with status: ${status}\nLogs:\n${logs}`
+          `Container exited unexpectedly with status: ${status}\nLogs:\n${logs}`,
         );
       }
 
@@ -529,28 +595,28 @@ async function waitForContainerRunning(
   }
 
   throw new Error(
-    `Container ${containerName} did not reach running state after ${maxAttempts} attempts`
+    `Container ${containerName} did not reach running state after ${maxAttempts} attempts`,
   );
 }
 
 async function waitForPostgresReady(
   containerName: string,
-  maxAttempts = 30
+  maxAttempts = 30,
 ): Promise<void> {
   for (let i = 0; i < maxAttempts; i++) {
     // First check if container is still running
     try {
       const { stdout: status } = await execAsync(
-        `docker inspect -f '{{.State.Status}}' ${containerName}`
+        `docker inspect -f '{{.State.Status}}' ${containerName}`,
       );
       const containerStatus = status.trim();
       if (containerStatus === "exited" || containerStatus === "dead") {
         // Container died, get logs for debugging
         const { stdout: logs } = await execAsync(
-          `docker logs ${containerName} 2>&1`
+          `docker logs ${containerName} 2>&1`,
         );
         throw new Error(
-          `Postgres container exited unexpectedly. Status: ${containerStatus}\nLogs:\n${logs}`
+          `Postgres container exited unexpectedly. Status: ${containerStatus}\nLogs:\n${logs}`,
         );
       }
     } catch (e) {
@@ -574,27 +640,27 @@ async function waitForPostgresReady(
   // Final attempt failed, get logs for debugging
   try {
     const { stdout: logs } = await execAsync(
-      `docker logs ${containerName} 2>&1`
+      `docker logs ${containerName} 2>&1`,
     );
     throw new Error(
-      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.\nLogs:\n${logs}`
+      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.\nLogs:\n${logs}`,
     );
   } catch (e) {
     if (e instanceof Error && e.message.includes("failed to become ready")) {
       throw e;
     }
     throw new Error(
-      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.`
+      `Postgres container ${containerName} failed to become ready after ${maxAttempts} attempts.`,
     );
   }
 }
 
 async function getContainerPort(
   containerName: string,
-  containerPort: number
+  containerPort: number,
 ): Promise<number> {
   const { stdout } = await execAsync(
-    `docker port ${containerName} ${containerPort}`
+    `docker port ${containerName} ${containerPort}`,
   );
   // Output like "0.0.0.0:55432" or ":::55432"
   const match = stdout.match(/:(\d+)/);

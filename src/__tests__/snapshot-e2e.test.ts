@@ -179,26 +179,24 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.03T10.00.00.seed-data.seed.local-dev.sql", path: path.join(scriptsDir, "2024.02.03T10.00.00.seed-data.seed.local-dev.sql") },
       ];
 
-      const result = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const result = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Verify schema snapshot contains table definition
-      assert.ok(result.schemaMigration.content.includes("CREATE TABLE"), 
+      // Verify snapshot contains table definition
+      assert.ok(result.migrationScriptContent.includes("CREATE TABLE"),
         "Schema should contain CREATE TABLE");
-      assert.ok(result.schemaMigration.content.includes("users"),
+      assert.ok(result.migrationScriptContent.includes("users"),
         "Schema should contain users table");
-      assert.ok(result.schemaMigration.content.includes("email"),
+      assert.ok(result.migrationScriptContent.includes("email"),
         "Schema should contain email column (from second migration)");
 
-      // Verify data snapshot contains the seeded data
-      assert.ok(result.seedMigration.content.includes("COPY") || result.seedMigration.content.includes("test-user"),
-        "Data should contain seeded data");
+      // Verify snapshot contains the seeded data
+      assert.ok(
+        result.migrationScriptContent.includes("COPY") ||
+          result.migrationScriptContent.includes("test-user"),
+        "Data should contain seeded data",
+      );
 
-      // Verify format is SQL
-      assert.equal(result.schemaMigration.format, "sql");
-      assert.equal(result.seedMigration.format, "sql");
+      assert.equal(result.format, "sql");
     });
 
     it("C1-5 & C1-6: schema dump excludes data, data dump excludes schema", async () => {
@@ -236,25 +234,16 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.02T10.00.00.seed.seed.local-dev.sql", path: path.join(scriptsDir, "2024.02.02T10.00.00.seed.seed.local-dev.sql") },
       ];
 
-      const result = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const result = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Schema should have CREATE TABLE but not INSERT/COPY data
-      assert.ok(result.schemaMigration.content.includes("CREATE TABLE"),
-        "Schema should have CREATE TABLE");
-      assert.ok(!result.schemaMigration.content.includes("item1"),
-        "Schema should NOT contain data values");
-      assert.ok(!result.schemaMigration.content.includes("INSERT"),
-        "Schema should NOT contain INSERT statements");
+      const content = result.migrationScriptContent;
+      const parts = content.split("\n\n-- SNAPSHOT MIGRATION");
+      const schemaPart = parts[0] ?? "";
 
-      // Data should have COPY/INSERT but not CREATE TABLE  
-      assert.ok(!result.seedMigration.content.includes("CREATE TABLE"),
-        "Data should NOT have CREATE TABLE");
-      // Data uses COPY format
-      assert.ok(result.seedMigration.content.includes("COPY") || 
-                result.seedMigration.content.includes("items"),
+      assert.ok(content.includes("CREATE TABLE"), "Schema should have CREATE TABLE");
+      assert.ok(!schemaPart.includes("item1"), "Schema should NOT contain data values");
+      assert.ok(!schemaPart.includes("INSERT"), "Schema should NOT contain INSERT statements");
+      assert.ok(content.includes("COPY") || content.includes("items"),
         "Data should reference the items table");
     });
 
@@ -288,16 +277,19 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.01T10.00.00.create-table.sql", path: path.join(scriptsDir, "2024.02.01T10.00.00.create-table.sql") },
       ];
 
-      const resultNoOwner = await dbConfigNoOwner.generateSnapshot!({
-        env: "local-dev",
+      const resultNoOwner = await dbConfigNoOwner.generateSnapshot!(
         scripts,
-      });
+        "local-dev",
+      );
 
-      // Should NOT contain OWNER TO or GRANT statements
-      assert.ok(!resultNoOwner.schemaMigration.content.includes("OWNER TO"),
-        "Should not have OWNER TO when includeOwnership=false");
-      assert.ok(!resultNoOwner.schemaMigration.content.includes("GRANT"),
-        "Should not have GRANT when includePrivileges=false");
+      assert.ok(
+        !resultNoOwner.migrationScriptContent.includes("OWNER TO"),
+        "Should not have OWNER TO when includeOwnership=false",
+      );
+      assert.ok(
+        !resultNoOwner.migrationScriptContent.includes("GRANT"),
+        "Should not have GRANT when includePrivileges=false",
+      );
     });
 
     it("C1-11: generated SQL is wrapped in transaction", async () => {
@@ -327,20 +319,10 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.01T10.00.00.create-table.sql", path: path.join(scriptsDir, "2024.02.01T10.00.00.create-table.sql") },
       ];
 
-      const result = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const result = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Both schema and data should be wrapped in transaction
-      assert.ok(result.schemaMigration.content.includes("BEGIN"),
-        "Schema should start transaction");
-      assert.ok(result.schemaMigration.content.includes("COMMIT"),
-        "Schema should commit transaction");
-      assert.ok(result.seedMigration.content.includes("BEGIN"),
-        "Data should start transaction");
-      assert.ok(result.seedMigration.content.includes("COMMIT"),
-        "Data should commit transaction");
+      assert.ok(result.migrationScriptContent.includes("BEGIN"));
+      assert.ok(result.migrationScriptContent.includes("COMMIT"));
     });
 
     it("C1-12: header comment lists all scripts", async () => {
@@ -376,18 +358,15 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.02T10.00.00.second.sql", path: path.join(scriptsDir, "2024.02.02T10.00.00.second.sql") },
       ];
 
-      const result = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const result = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Header should list both scripts
-      assert.ok(result.schemaMigration.content.includes("SNAPSHOT"),
-        "Should have SNAPSHOT header");
-      assert.ok(result.schemaMigration.content.includes("2024.02.01T10.00.00.first.sql"),
-        "Should list first script");
-      assert.ok(result.schemaMigration.content.includes("2024.02.02T10.00.00.second.sql"),
-        "Should list second script");
+      assert.ok(result.migrationScriptContent.includes("SNAPSHOT"));
+      assert.ok(
+        result.migrationScriptContent.includes("2024.02.01T10.00.00.first.sql"),
+      );
+      assert.ok(
+        result.migrationScriptContent.includes("2024.02.02T10.00.00.second.sql"),
+      );
     });
 
     it("C1-14: format is sql", async () => {
@@ -417,13 +396,9 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.01T10.00.00.test.sql", path: path.join(scriptsDir, "2024.02.01T10.00.00.test.sql") },
       ];
 
-      const result = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const result = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      assert.equal(result.schemaMigration.format, "sql");
-      assert.equal(result.seedMigration.format, "sql");
+      assert.equal(result.format, "sql");
     });
   });
 
@@ -501,26 +476,13 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
           await runnable.up({ name: script.name, path: script.path, context: { pool: originalPool } });
         }
 
-        // Generate snapshot
-        const snapshot = await dbConfig.generateSnapshot!({
-          env: "local-dev",
-          scripts,
-        });
+        const snapshot = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-        // Apply snapshot to snapshotDb using psql (handles COPY and special pg_dump syntax)
         const { execSync } = await import("child_process");
         const psqlArgs = `-h ${POSTGRES_CONFIG.host} -p ${POSTGRES_CONFIG.port} -U ${POSTGRES_CONFIG.user} -v ON_ERROR_STOP=1`;
-        
-        // Apply schema
-        execSync(`psql ${psqlArgs} -d ${snapshotDbName}`, {
-          input: snapshot.schemaMigration.content,
-          env: { ...process.env, PGPASSWORD: POSTGRES_CONFIG.password },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
 
-        // Apply data
         execSync(`psql ${psqlArgs} -d ${snapshotDbName}`, {
-          input: snapshot.seedMigration.content,
+          input: snapshot.migrationScriptContent,
           env: { ...process.env, PGPASSWORD: POSTGRES_CONFIG.password },
           stdio: ["pipe", "pipe", "pipe"],
         });
@@ -645,41 +607,26 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.02T10.00.00.seed.seed.local-dev.sql", path: path.join(scriptsDir, "2024.02.02T10.00.00.seed.seed.local-dev.sql") },
       ];
 
-      // Generate snapshot
-      const snapshot = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const snapshot = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Write snapshot files to disk with snapshot naming convention
-      const schemaSnapshotName = "2024.02.03T10.00.00.snapshot-schema.sql";
-      const seedSnapshotName = "2024.02.03T10.00.00.snapshot-seed.local-dev.sql";
-      const schemaSnapshotPath = path.join(scriptsDir, schemaSnapshotName);
-      const seedSnapshotPath = path.join(scriptsDir, seedSnapshotName);
-      
-      writeFileSync(schemaSnapshotPath, snapshot.schemaMigration.content);
-      writeFileSync(seedSnapshotPath, snapshot.seedMigration.content);
+      const snapshotName = "2024.02.03T10.00.00.snapshot.local-dev.sql";
+      const snapshotPath = path.join(scriptsDir, snapshotName);
+      writeFileSync(snapshotPath, snapshot.migrationScriptContent);
 
-      // Create a fresh database
       await createTestDb(dbName);
       const pool = createPool(dbName);
 
       try {
-        // Apply schema snapshot via resolveScript
-        const schemaRunnable = dbConfig.resolveScript({
-          name: schemaSnapshotName,
-          path: schemaSnapshotPath,
+        const runnable = dbConfig.resolveScript({
+          name: snapshotName,
+          path: snapshotPath,
           context: { pool },
         });
-        await schemaRunnable.up({ name: schemaSnapshotName, path: schemaSnapshotPath, context: { pool } });
-
-        // Apply seed snapshot via resolveScript  
-        const seedRunnable = dbConfig.resolveScript({
-          name: seedSnapshotName,
-          path: seedSnapshotPath,
+        await runnable.up({
+          name: snapshotName,
+          path: snapshotPath,
           context: { pool },
         });
-        await seedRunnable.up({ name: seedSnapshotName, path: seedSnapshotPath, context: { pool } });
 
         // Verify the state is correct
         const result = await pool.query("SELECT name FROM items ORDER BY name");
@@ -740,28 +687,15 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         { name: "2024.02.01T10.00.00.init.sql", path: path.join(scriptsDir, "2024.02.01T10.00.00.init.sql") },
       ];
 
-      // Generate snapshot
-      const snapshot = await dbConfig.generateSnapshot!({
-        env: "local-dev",
-        scripts,
-      });
+      const snapshot = await dbConfig.generateSnapshot!(scripts, "local-dev");
 
-      // Create database and apply snapshot using psql
       await createTestDb(dbName);
-      
+
       const { execSync } = await import("child_process");
       const psqlArgs = `-h ${POSTGRES_CONFIG.host} -p ${POSTGRES_CONFIG.port} -U ${POSTGRES_CONFIG.user} -v ON_ERROR_STOP=1 -d ${dbName}`;
 
-      // Apply schema using psql (handles pg_dump special syntax)
       execSync(`psql ${psqlArgs}`, {
-        input: snapshot.schemaMigration.content,
-        env: { ...process.env, PGPASSWORD: POSTGRES_CONFIG.password },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-
-      // Apply data using psql
-      execSync(`psql ${psqlArgs}`, {
-        input: snapshot.seedMigration.content,
+        input: snapshot.migrationScriptContent,
         env: { ...process.env, PGPASSWORD: POSTGRES_CONFIG.password },
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -841,71 +775,67 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
           { name: "2024.02.02T10.00.00.seed.seed.staging.sql", path: path.join(scriptsDir, "2024.02.02T10.00.00.seed.seed.staging.sql") },
         ];
 
-        // Generate snapshots for each environment
-        const localDevSnapshot = await dbConfig.generateSnapshot!({
-          env: "local-dev",
-          scripts: localDevScripts,
-        });
+        const localDevSnapshot = await dbConfig.generateSnapshot!(
+          localDevScripts,
+          "local-dev",
+        );
+        const stagingSnapshot = await dbConfig.generateSnapshot!(
+          stagingScripts,
+          "staging",
+        );
 
-        const stagingSnapshot = await dbConfig.generateSnapshot!({
-          env: "staging",
-          scripts: stagingScripts,
-        });
+        assert.ok(localDevSnapshot.migrationScriptContent.includes("settings"));
+        assert.ok(stagingSnapshot.migrationScriptContent.includes("settings"));
 
-        // The schema snapshots should be functionally identical (both have same table)
-        assert.ok(localDevSnapshot.schemaMigration.content.includes("settings"));
-        assert.ok(stagingSnapshot.schemaMigration.content.includes("settings"));
+        const localDevSnapshotName =
+          "2024.02.03T10.00.00.snapshot.local-dev.sql";
+        const stagingSnapshotName =
+          "2024.02.03T10.00.00.snapshot.staging.sql";
+        const localDevSnapshotPath = path.join(
+          scriptsDir,
+          localDevSnapshotName,
+        );
+        const stagingSnapshotPath = path.join(
+          scriptsDir,
+          stagingSnapshotName,
+        );
 
-        // Write snapshot files
-        const schemaPath = path.join(scriptsDir, "2024.02.03T10.00.00.snapshot-schema.sql");
-        const localDevSeedPath = path.join(scriptsDir, "2024.02.03T10.00.00.snapshot-seed.local-dev.sql");
-        const stagingSeedPath = path.join(scriptsDir, "2024.02.03T10.00.00.snapshot-seed.staging.sql");
+        writeFileSync(
+          localDevSnapshotPath,
+          localDevSnapshot.migrationScriptContent,
+        );
+        writeFileSync(
+          stagingSnapshotPath,
+          stagingSnapshot.migrationScriptContent,
+        );
 
-        // Use one schema snapshot (they're the same)
-        writeFileSync(schemaPath, localDevSnapshot.schemaMigration.content);
-        writeFileSync(localDevSeedPath, localDevSnapshot.seedMigration.content);
-        writeFileSync(stagingSeedPath, stagingSnapshot.seedMigration.content);
-
-        // Create both databases
         await createTestDb(localDevDbName);
         await createTestDb(stagingDbName);
-        
+
         localDevPool = createPool(localDevDbName);
         stagingPool = createPool(stagingDbName);
 
-        // Apply schema to both databases via resolveScript
-        const schemaName = "2024.02.03T10.00.00.snapshot-schema.sql";
-        
-        const localDevSchemaRunnable = dbConfig.resolveScript({
-          name: schemaName,
-          path: schemaPath,
+        const localDevRunnable = dbConfig.resolveScript({
+          name: localDevSnapshotName,
+          path: localDevSnapshotPath,
           context: { pool: localDevPool },
         });
-        await localDevSchemaRunnable.up({ name: schemaName, path: schemaPath, context: { pool: localDevPool } });
-
-        const stagingSchemaRunnable = dbConfig.resolveScript({
-          name: schemaName,
-          path: schemaPath,
-          context: { pool: stagingPool },
-        });
-        await stagingSchemaRunnable.up({ name: schemaName, path: schemaPath, context: { pool: stagingPool } });
-
-        // Apply env-specific seeds via resolveScript
-        const localDevSeedName = "2024.02.03T10.00.00.snapshot-seed.local-dev.sql";
-        const localDevSeedRunnable = dbConfig.resolveScript({
-          name: localDevSeedName,
-          path: localDevSeedPath,
+        await localDevRunnable.up({
+          name: localDevSnapshotName,
+          path: localDevSnapshotPath,
           context: { pool: localDevPool },
         });
-        await localDevSeedRunnable.up({ name: localDevSeedName, path: localDevSeedPath, context: { pool: localDevPool } });
 
-        const stagingSeedName = "2024.02.03T10.00.00.snapshot-seed.staging.sql";
-        const stagingSeedRunnable = dbConfig.resolveScript({
-          name: stagingSeedName,
-          path: stagingSeedPath,
+        const stagingRunnable = dbConfig.resolveScript({
+          name: stagingSnapshotName,
+          path: stagingSnapshotPath,
           context: { pool: stagingPool },
         });
-        await stagingSeedRunnable.up({ name: stagingSeedName, path: stagingSeedPath, context: { pool: stagingPool } });
+        await stagingRunnable.up({
+          name: stagingSnapshotName,
+          path: stagingSnapshotPath,
+          context: { pool: stagingPool },
+        });
 
         // Verify databases have different env-specific data
         const localDevResult = await localDevPool.query("SELECT name, value FROM settings ORDER BY name");

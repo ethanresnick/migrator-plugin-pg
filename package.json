@@ -1,6 +1,6 @@
 {
   "name": "@ethanresnick/migrator-plugin-postgres",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -21,7 +21,7 @@
     "dist"
   ],
   "devDependencies": {
-    "@ethanresnick/migrator": "^2.1.1",
+    "@ethanresnick/migrator": "^3.0.0",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.15.4",
     "pg": "^8.16.0",
@@ -30,13 +30,11 @@
     "umzug": "^3.8.2"
   },
   "peerDependencies": {
-    "@ethanresnick/migrator": "^2.1.1",
-    "@types/pg": "^8.15.4",
-    "pg": "^8.16.0",
-    "umzug": "^3.8.2"
+    "@ethanresnick/migrator": "^3.0.0",
+    "pg": "8.x.x",
+    "umzug": "3.x.x"
   },
-  "packageManager": "pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c",
   "dependencies": {
-    "@ethanresnick/type-party": "^0.0.1"
+    "type-party": "^0.7.3"
   }
 }
