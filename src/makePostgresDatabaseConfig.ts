@@ -50,14 +50,13 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     /**
      * Include CREATE ROLE statements in the schema snapshot. Roles are
      * cluster-level objects and are dumped using pg_dumpall --roles-only.
+     * Passwords are not included by default. Individual roles can be excluded
+     * if they're created outside of the migrations.
      */
-    includeRoles?: boolean;
-
-    /**
-     * Include passwords for roles in the schema snapshot.
-     * Default: false
-     */
-    includeRolePasswords?: boolean;
+    includeRoles?: false | {
+      includePasswords?: boolean;
+      toSkip?: string[];
+    };
 
     /**
      * Path to an init script that will be mounted into the Docker container
@@ -70,11 +69,16 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
      * If the migrations are themselves tracked in the same database, then the
      * storage system may create a schema to track them before the snapshot can
      * be applied, such that the snapshod also creating that schema will result
-     * in a "schema rlaedy exists" error. To avoid that, set this to the name of
-     * the schema holding the migrations, and that schema will not appear in the
-     * snapshot.
+     * in a "schema already exists" error. To avoid that, set this to the name
+     * of the schema holding the migrations, and that schema will not appear in
+     * the snapshot.
      */
     migrationsSchemaName?: string;
+
+    /**
+     * If some roles are created outside of the 
+     */
+    rolesToSkip?: string[];
 
     /**
      * Additional environment variables to pass to the Docker container.
@@ -379,9 +383,10 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
 
         // Dumping roles will put (hashed) passwords in the snapshot, which is
         // not desirable usually.
-        const includeRoles = opts.snapshot?.includeRoles ?? true;
-        const includeRolePasswords =
-          opts.snapshot?.includeRolePasswords ?? false;
+        const includeRoles = opts.snapshot?.includeRoles ?? {
+          includePasswords: false,
+          toSkip: [],
+        };
 
         const ownerFlag = includeOwnership ? "" : "--no-owner ";
         const privilegesFlag = includePrivileges ? "" : "--no-privileges ";
@@ -394,18 +399,20 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         if (includeRoles) {
           console.log("Dumping roles...");
           const { stdout: rawRolesDump } = await execAsync(
-            `docker exec ${containerName} pg_dumpall -U postgres --roles-only${includeRolePasswords ? "" : " --no-role-passwords"}`,
+            `docker exec ${containerName} pg_dumpall -U postgres --roles-only${includeRoles.includePasswords ? "" : " --no-role-passwords"}`,
           );
           // Filter out the default postgres superuser role since it always exists
           rolesDump = rawRolesDump
             .split("\n")
             .filter((line) => {
-              // Skip CREATE ROLE postgres and ALTER ROLE postgres lines
+              const rolesToSkip = ["postgres", ...(includeRoles.toSkip ?? [])];
+              // Skip CREATE ROLE postgres and ALTER ROLE postgres lines, plus
+              // other roles in the toSkip list
               const trimmed = line.trim();
-              return (
-                !trimmed.startsWith("CREATE ROLE postgres") &&
-                !trimmed.startsWith("ALTER ROLE postgres")
-              );
+              return !rolesToSkip.some(r => (
+                trimmed.startsWith(`CREATE ROLE ${r}`) ||
+                trimmed.startsWith(`ALTER ROLE ${r}`)
+              ));
             })
             .join("\n")
             .trim();

@@ -1,6 +1,6 @@
 {
   "name": "@ethanresnick/migrator-plugin-postgres",
-  "version": "3.0.1",
+  "version": "4.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
