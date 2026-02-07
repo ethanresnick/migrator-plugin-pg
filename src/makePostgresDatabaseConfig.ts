@@ -177,7 +177,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
               async up() {
                 const stream = createReadStream(scriptPath, "utf8");
                 await executeSqlViaPsql(pool, stream, {
-                  onErrorStop: false,
+                  onErrorStop: true,
                 });
                 if (opts.snapshot?.postSnapshotHook) {
                   await opts.snapshot.postSnapshotHook(params.context);
