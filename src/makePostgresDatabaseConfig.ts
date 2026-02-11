@@ -92,7 +92,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
      * This role must have the necessary permissions to take the snapshot.
      * Default: "postgres"
      */
-    snaphshotUser: {
+    snaphshotUser?: {
       name: string;
       password: string;
     },
