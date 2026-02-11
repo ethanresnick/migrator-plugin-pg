@@ -88,6 +88,16 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     dockerEnv?: Record<string, string>;
 
     /**
+     * Role to use to take the snapshot.
+     * This role must have the necessary permissions to take the snapshot.
+     * Default: "postgres"
+     */
+    snaphshotUser: {
+      name: string;
+      password: string;
+    },
+
+    /**
      * Code to run after the snapshot has been applied to the database.
      * Useful for things like setting role passwords.
      */
@@ -352,7 +362,8 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         const snapshotPool = new Pool({
           host: "localhost",
           port: hostPort,
-          user: "postgres",
+          user: opts.snapshot?.snaphshotUser?.name ?? "postgres",
+          ...(opts.snapshot?.snaphshotUser?.password ? { password: opts.snapshot.snaphshotUser.password } : {}),
           database: databaseName,
           max: 1,
         });
