@@ -92,7 +92,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
      * This role must have the necessary permissions to take the snapshot.
      * Default: "postgres"
      */
-    snaphshotUser?: {
+    snapshotUser?: {
       name: string;
       password: string;
     },
@@ -362,8 +362,8 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
         const snapshotPool = new Pool({
           host: "localhost",
           port: hostPort,
-          user: opts.snapshot?.snaphshotUser?.name ?? "postgres",
-          ...(opts.snapshot?.snaphshotUser?.password ? { password: opts.snapshot.snaphshotUser.password } : {}),
+          user: opts.snapshot?.snapshotUser?.name ?? "postgres",
+          ...(opts.snapshot?.snapshotUser?.password ? { password: opts.snapshot.snapshotUser.password } : {}),
           database: databaseName,
           max: 1,
         });
