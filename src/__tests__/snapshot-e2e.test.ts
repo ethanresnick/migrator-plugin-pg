@@ -75,6 +75,17 @@ function createPool(dbName: string): Pool {
 }
 
 /**
+ * Builds the run context that `createContext` would build for a pool. These
+ * tests call `resolveScript` directly, so they have to supply it themselves.
+ */
+function createContext(pool: Pool) {
+  return {
+    pool,
+    viewValidation: { migrationAttempted: false, migrationFailed: false },
+  };
+}
+
+/**
  * Sets up a test scripts directory with sample migrations
  */
 function setupTestScripts(
@@ -471,9 +482,9 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
           const runnable = dbConfig.resolveScript({
             name: script.name,
             path: script.path,
-            context: { pool: originalPool },
+            context: createContext(originalPool),
           });
-          await runnable.up({ name: script.name, path: script.path, context: { pool: originalPool } });
+          await runnable.up({ name: script.name, path: script.path, context: createContext(originalPool) });
         }
 
         const snapshot = await dbConfig.generateSnapshot!(scripts, "local-dev");
@@ -620,12 +631,12 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         const runnable = dbConfig.resolveScript({
           name: snapshotName,
           path: snapshotPath,
-          context: { pool },
+          context: createContext(pool),
         });
         await runnable.up({
           name: snapshotName,
           path: snapshotPath,
-          context: { pool },
+          context: createContext(pool),
         });
 
         // Verify the state is correct
@@ -818,23 +829,23 @@ describe("Postgres Snapshot E2E Tests", { skip: false }, () => {
         const localDevRunnable = dbConfig.resolveScript({
           name: localDevSnapshotName,
           path: localDevSnapshotPath,
-          context: { pool: localDevPool },
+          context: createContext(localDevPool),
         });
         await localDevRunnable.up({
           name: localDevSnapshotName,
           path: localDevSnapshotPath,
-          context: { pool: localDevPool },
+          context: createContext(localDevPool),
         });
 
         const stagingRunnable = dbConfig.resolveScript({
           name: stagingSnapshotName,
           path: stagingSnapshotPath,
-          context: { pool: stagingPool },
+          context: createContext(stagingPool),
         });
         await stagingRunnable.up({
           name: stagingSnapshotName,
           path: stagingSnapshotPath,
-          context: { pool: stagingPool },
+          context: createContext(stagingPool),
         });
 
         // Verify databases have different env-specific data

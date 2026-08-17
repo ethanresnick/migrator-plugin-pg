@@ -1,7 +1,6 @@
 import {
   isSnapshotScript,
   toFileBaseName,
-  wrapMigration,
   type DatabaseConfig,
   type SnapshotResult,
 } from "@ethanresnick/migrator";
@@ -23,6 +22,83 @@ type PostgresSupportedScriptFormats =
   (typeof postgresSupportedScriptFormats)[number];
 
 type PostgresContext = { pool: Pool };
+
+/**
+ * Per-run bookkeeping that lets the plugin validate the database's views once,
+ * at the end of the run, instead of after every script. Scanning every view is
+ * expensive on a production-sized database, so a run that applies no scripts —
+ * the common case in local development — must not pay for it at all.
+ */
+type ViewValidationState = {
+  /**
+   * True once an `up` or a `down` has started. Only a run that touched the
+   * schema can have broken a view.
+   */
+  migrationAttempted: boolean;
+
+  /**
+   * True once a script has thrown. Broken views are an expected consequence of
+   * a partly-applied run, so validation must not hide the error that caused it.
+   */
+  migrationFailed: boolean;
+};
+
+/**
+ * The context the plugin passes to scripts. It carries the view-validation
+ * state so that `resolveScript` can record what the run did and
+ * `destroyContext` can decide whether to validate.
+ */
+type PostgresRunContext = PostgresContext & {
+  viewValidation: ViewValidationState;
+};
+
+function makeViewValidationState(): ViewValidationState {
+  return { migrationAttempted: false, migrationFailed: false };
+}
+
+/**
+ * Reads a few rows from every view in the database. A view whose underlying
+ * table or column a migration renamed or dropped stays in the catalog and only
+ * fails when it's selected from, so this is how such breakage is caught.
+ */
+async function validatePostgresViews(pool: Pool): Promise<void> {
+  const views = await pool.query(`
+      SELECT
+        table_schema as "schemaName",
+        table_name as "viewName"
+      FROM information_schema.views
+      WHERE LOWER(table_schema) NOT IN ('information_schema', 'pg_catalog')
+      AND table_name NOT LIKE 'pg_stat_statements%'
+    `);
+
+  await Promise.all(
+    views.rows.map(async (it) => {
+      await pool.query(`
+        SELECT *
+        FROM ${escapeIdentifier(it.schemaName)}.${escapeIdentifier(it.viewName)}
+        LIMIT 10`);
+    }),
+  );
+}
+
+/**
+ * Wraps a script's `up`/`down` so the run records that a migration was
+ * attempted, and whether it failed, for the final view validation.
+ */
+function recordMigrationAttempt(
+  state: ViewValidationState,
+  runMigration: () => Promise<unknown>,
+): () => Promise<void> {
+  return async () => {
+    state.migrationAttempted = true;
+    try {
+      await runMigration();
+    } catch (error) {
+      state.migrationFailed = true;
+      throw error;
+    }
+  };
+}
 
 export function makePostgresDatabaseConfig<Environment extends string>(opts: {
   defaultScriptFormat: PostgresSupportedScriptFormats;
@@ -106,7 +182,7 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
 }): DatabaseConfig<
   Environment,
   PostgresSupportedScriptFormats,
-  PostgresContext
+  PostgresRunContext
 > {
   const {
     driverOpts,
@@ -157,11 +233,35 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
     },
 
     createContext(env) {
-      return { pool: poolsByEnvironment[env] };
+      return {
+        pool: poolsByEnvironment[env],
+        viewValidation: makeViewValidationState(),
+      };
     },
 
-    destroyContext(context) {
-      return context.pool.end();
+    async destroyContext(context) {
+      try {
+        const { migrationAttempted, migrationFailed } = context.viewValidation;
+
+        if (migrationAttempted) {
+          try {
+            await validatePostgresViews(context.pool);
+          } catch (error) {
+            // The script's error is the one worth reporting, so only surface a
+            // validation failure if every script succeeded.
+            if (!migrationFailed) {
+              throw error;
+            }
+
+            console.error(
+              "PostgreSQL view validation also failed after a migration error:",
+              error,
+            );
+          }
+        }
+      } finally {
+        await context.pool.end();
+      }
     },
 
     resolveScript(params) {
@@ -211,29 +311,20 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
               },
             };
 
-      async function validatePostgresViews() {
-        const views = await pool.query(`
-            SELECT 
-              table_schema as "schemaName",
-              table_name as "viewName"
-            FROM information_schema.views 
-            WHERE LOWER(table_schema) NOT IN ('information_schema', 'pg_catalog')
-            AND table_name NOT LIKE 'pg_stat_statements%'
-          `);
+      // Views are validated once for the whole run, in destroyContext, rather
+      // than after each script here; these wrappers only record what the run
+      // did so that destroyContext knows whether to validate and what to do
+      // with a validation error.
+      const { viewValidation } = params.context;
+      const baseDown = baseResult.down;
 
-        await Promise.all(
-          views.rows.map(async (it) => {
-            await pool.query(`
-              SELECT * 
-              FROM ${escapeIdentifier(it.schemaName)}.${escapeIdentifier(
-                it.viewName,
-              )}
-              LIMIT 10`);
-          }),
-        );
-      }
-
-      return wrapMigration({ runAfter: validatePostgresViews }, baseResult);
+      return {
+        ...baseResult,
+        up: recordMigrationAttempt(viewValidation, () => baseResult.up()),
+        ...(baseDown
+          ? { down: recordMigrationAttempt(viewValidation, () => baseDown()) }
+          : {}),
+      };
     },
 
     getTemplate(filePath: string) {
@@ -368,25 +459,41 @@ export function makePostgresDatabaseConfig<Environment extends string>(opts: {
           max: 1,
         });
 
-        // Apply all scripts using resolveScript
-        console.log(
-          `Applying ${scripts.length} scripts to ephemeral database...`,
-        );
-        for (const script of scripts) {
-          console.log(`  Applying: ${script.name}`);
-          const runnable = this.resolveScript({
-            name: script.name,
-            path: script.path,
-            context: { pool: snapshotPool },
-          });
-          await runnable.up({
-            name: script.name,
-            path: script.path,
-            context: { pool: snapshotPool },
-          });
-        }
+        const snapshotContext: PostgresRunContext = {
+          pool: snapshotPool,
+          viewValidation: makeViewValidationState(),
+        };
 
-        await snapshotPool.end();
+        try {
+          // Apply all scripts using resolveScript
+          console.log(
+            `Applying ${scripts.length} scripts to ephemeral database...`,
+          );
+          for (const script of scripts) {
+            console.log(`  Applying: ${script.name}`);
+            const runnable = this.resolveScript({
+              name: script.name,
+              path: script.path,
+              context: snapshotContext,
+            });
+            await runnable.up({
+              name: script.name,
+              path: script.path,
+              context: snapshotContext,
+            });
+          }
+
+          // This path never calls destroyContext, so it validates the views
+          // itself; a snapshot must not capture a schema with a broken view.
+          if (snapshotContext.viewValidation.migrationAttempted) {
+            console.log("Validating views...");
+            await validatePostgresViews(snapshotPool);
+          }
+        } finally {
+          // Otherwise an open pool's idle clients can keep the process alive
+          // after a failure here.
+          await snapshotPool.end();
+        }
 
         // Build pg_dump flags based on options
         const includeOwnership = opts.snapshot?.includeOwnership ?? true;
